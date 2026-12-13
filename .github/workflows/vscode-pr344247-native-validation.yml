@@ -1,0 +1,121 @@
+name: VS Code PR 344247 native validation
+on:
+  push:
+    branches: [validation/vscode-pr344247-linux-20261213]
+    paths: [.github/workflows/vscode-pr344247-native-validation.yml]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PNPM_CONFIG_FROZEN_LOCKFILE: 'true'
+      PR_HEAD: 61a2cd5d329eae50b3fe54ee8dea370b8d68b9d4
+      PR_TREE: 5938b253fc0f2db480784938b4199707e862710c
+    steps:
+      - name: Check out the exact PR source, not the workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sanskarIN/vscode
+          ref: 61a2cd5d329eae50b3fe54ee8dea370b8d68b9d4
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify source and lockfile
+        run: |
+          mkdir -p "$RUNNER_TEMP/vscode-validation"
+          {
+            test "$(git rev-parse HEAD)" = "$PR_HEAD"
+            test "$(git rev-parse HEAD^{tree})" = "$PR_TREE"
+            test -z "$(git status --porcelain)"
+            git show -s --format='%H %T' HEAD
+            printf '%s  pnpm-lock.yaml\n' 38a65d24d84a8c24ffd060e679b5d2de96c9c2fb34ca42c031db2f1b23160e1d | sha256sum --check
+            df -h .
+            free -h
+          } | tee "$RUNNER_TEMP/vscode-validation/source.log"
+      - name: Set up the pinned Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Set up the pinned pnpm
+        uses: ./.github/actions/setup-pnpm
+      - name: Install the repository CI Linux prerequisites
+        uses: ./.github/actions/install-linux-packages
+      - name: Install locked native dependencies
+        run: |
+          test "$(node -v)" = v24.22.3
+          test "$(pnpm -v)" = 12.26.0
+          /usr/bin/time -v pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/vscode-validation/install.log"
+          git diff --exit-code -- pnpm-lock.yaml build/pnpm-lock.yaml remote/pnpm-lock.yaml
+      - name: Native TypeScript typecheck
+        id: typecheck
+        continue-on-error: true
+        run: /usr/bin/time -v pnpm run typecheck-client 2>&1 | tee "$RUNNER_TEMP/vscode-validation/typecheck.log"
+      - name: Compile Code OSS
+        id: compile
+        run: /usr/bin/time -v pnpm run compile 2>&1 | tee "$RUNNER_TEMP/vscode-validation/compile.log"
+      - name: Launch the Code OSS development binary
+        id: smoke
+        continue-on-error: true
+        run: xvfb-run -a ./scripts/code.sh --version 2>&1 | tee "$RUNNER_TEMP/vscode-validation/code-oss-version.log"
+      - name: Install the Chromium test browser
+        run: pnpm exec playwright install --with-deps chromium 2>&1 | tee "$RUNNER_TEMP/vscode-validation/playwright-install.log"
+      - name: Run all five rendered-pane cases in Chromium
+        id: panes
+        continue-on-error: true
+        run: |
+          log="$RUNNER_TEMP/vscode-validation/rendered-pane.log"
+          /usr/bin/time -v pnpm run test-browser-no-install --browser chromium --reporter spec \
+            --run src/vs/workbench/test/browser/actions/viewNavigationPane.test.ts 2>&1 | tee "$log"
+          grep -Eq '(^|[^[:digit:]])5 passing' "$log"
+      - name: Run the related browser regression suites
+        id: browser
+        continue-on-error: true
+        run: |
+          /usr/bin/time -v pnpm run test-browser-no-install --browser chromium --reporter spec \
+            --run src/vs/workbench/test/browser/actions/viewNavigationActions.test.ts \
+            --run src/vs/workbench/test/browser/actions/viewNavigationContainer.test.ts \
+            --run src/vs/workbench/test/browser/actions/viewNavigationEdgeCases.test.ts \
+            --run src/vs/workbench/test/browser/actions/viewNavigationWorkbench.test.ts \
+            --run src/vs/workbench/contrib/search/test/browser/searchFocus.test.ts \
+            --run src/vs/workbench/contrib/extensions/test/browser/extensionsFocus.test.ts \
+            2>&1 | tee "$RUNNER_TEMP/vscode-validation/browser-regressions.log"
+      - name: Record completed steps and remaining resources
+        if: always()
+        env:
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          PANES: ${{ steps.panes.outcome }}
+          BROWSER: ${{ steps.browser.outcome }}
+        run: |
+          d="$RUNNER_TEMP/vscode-validation"
+          mkdir -p "$d"
+          {
+            printf 'TypeScript: %s\nCompile: %s\nCode OSS launch: %s\nRendered panes: %s\nBrowser regressions: %s\n' "$TYPECHECK" "$COMPILE" "$SMOKE" "$PANES" "$BROWSER"
+            df -h .
+            free -h
+          } | tee "$d/outcomes.log"
+      - name: Upload public validation logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vscode-344247-linux-validation
+          path: ${{ runner.temp }}/vscode-validation/*.log
+          retention-days: 7
+      - name: Fail if any required step did not pass
+        if: always()
+        env:
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          COMPILE: ${{ steps.compile.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          PANES: ${{ steps.panes.outcome }}
+          BROWSER: ${{ steps.browser.outcome }}
+        run: |
+          for result in "$TYPECHECK" "$COMPILE" "$SMOKE" "$PANES" "$BROWSER"; do
+            test "$result" = success
+          done
