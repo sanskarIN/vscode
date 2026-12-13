@@ -2,7 +2,6 @@ name: VS Code PR 344247 native validation
 on:
   push:
     branches: [validation/vscode-pr344247-linux-20261213]
-    paths: [.github/workflows/vscode-pr344247-native-validation.yml]
 permissions:
   contents: read
 jobs:
